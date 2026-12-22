@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js
+apps/web/.next/
+apps/web/out/
+.vercel/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# .NET / Windows Agent
+apps/windows-agent/**/bin/
+apps/windows-agent/**/obj/
+apps/windows-agent/publish/
+apps/windows-agent/installer/Output/
+*.user
+*.suo
+*.vs/
+
+# Env & secrets
+.env
+.env.local
+.env.*.local
+*.pfx
+*.snk
+
+# Logs & OS
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

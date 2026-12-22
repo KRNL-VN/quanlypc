@@ -1,0 +1,64 @@
+name: Build & Release Windows Agent
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-agent:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore & Publish QuanLyPC Agent (win-x64)
+        run: |
+          dotnet publish apps/windows-agent/src/QuanLyPC.Agent/QuanLyPC.Agent.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -o apps/windows-agent/publish/win-x64
+
+      - name: Create Portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Compress-Archive -Path apps/windows-agent/publish/win-x64/* -DestinationPath dist-release/QuanLyPC-Agent-Portable-win-x64.zip -Force
+
+      - name: Build Inno Setup Installer (QuanLyPC-Agent-Setup.exe)
+        shell: pwsh
+        run: |
+          iscc apps/windows-agent/installer/QuanLyPC-Agent.iss
+          Copy-Item apps/windows-agent/installer/Output/QuanLyPC-Agent-Setup.exe dist-release/QuanLyPC-Agent-Setup.exe
+
+      - name: Generate SHA-256 Checksums
+        shell: pwsh
+        run: |
+          Get-FileHash dist-release/QuanLyPC-Agent-Setup.exe, dist-release/QuanLyPC-Agent-Portable-win-x64.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content dist-release/SHA256SUMS.txt
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quanlypc-windows-agent
+          path: dist-release/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-release/QuanLyPC-Agent-Setup.exe
+            dist-release/QuanLyPC-Agent-Portable-win-x64.zip
+            dist-release/SHA256SUMS.txt
+          generate_release_notes: true
