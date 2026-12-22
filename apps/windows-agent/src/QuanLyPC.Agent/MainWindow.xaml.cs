@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Windows;
 using System.Windows.Media;
 using QuanLyPC.Agent.Services;
+using MediaColor = System.Windows.Media.Color;
 
 namespace QuanLyPC.Agent;
 
@@ -49,26 +50,26 @@ public partial class MainWindow : Window
         if (!_worker.IsPaired)
         {
             TxtStatus.Text = "Chưa liên kết";
-            BadgeStatus.Background = new SolidColorBrush(Color.FromRgb(241, 245, 249));
-            TxtStatus.Foreground = new SolidColorBrush(Color.FromRgb(71, 85, 105));
+            BadgeStatus.Background = new SolidColorBrush(MediaColor.FromRgb(241, 245, 249));
+            TxtStatus.Foreground = new SolidColorBrush(MediaColor.FromRgb(71, 85, 105));
         }
         else if (_worker.IsMonitoringPaused)
         {
             TxtStatus.Text = "Đã tạm dừng";
-            BadgeStatus.Background = new SolidColorBrush(Color.FromRgb(254, 243, 199));
-            TxtStatus.Foreground = new SolidColorBrush(Color.FromRgb(146, 64, 14));
+            BadgeStatus.Background = new SolidColorBrush(MediaColor.FromRgb(254, 243, 199));
+            TxtStatus.Foreground = new SolidColorBrush(MediaColor.FromRgb(146, 64, 14));
         }
         else if (_worker.IsConnected)
         {
             TxtStatus.Text = "Đang trực tuyến";
-            BadgeStatus.Background = new SolidColorBrush(Color.FromRgb(209, 250, 229));
-            TxtStatus.Foreground = new SolidColorBrush(Color.FromRgb(6, 95, 70));
+            BadgeStatus.Background = new SolidColorBrush(MediaColor.FromRgb(209, 250, 229));
+            TxtStatus.Foreground = new SolidColorBrush(MediaColor.FromRgb(6, 95, 70));
         }
         else
         {
             TxtStatus.Text = "Đang kết nối lại...";
-            BadgeStatus.Background = new SolidColorBrush(Color.FromRgb(254, 226, 226));
-            TxtStatus.Foreground = new SolidColorBrush(Color.FromRgb(153, 27, 27));
+            BadgeStatus.Background = new SolidColorBrush(MediaColor.FromRgb(254, 226, 226));
+            TxtStatus.Foreground = new SolidColorBrush(MediaColor.FromRgb(153, 27, 27));
         }
     }
 
