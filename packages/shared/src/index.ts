@@ -2,9 +2,9 @@ export const PASSWORD_MAX_AGE_DAYS = 180;
 export const PASSWORD_WARN_BEFORE_DAYS = 15;
 export const PAIRING_CODE_TTL_MINUTES = 5;
 export const PAIRING_MAX_ATTEMPTS = 5;
-export const DEVICE_OFFLINE_THRESHOLD_SECONDS = 150; // 2.5x default 60s heartbeat
-export const DEFAULT_HEARTBEAT_INTERVAL_SEC = 60;
-export const HIGH_FREQ_HEARTBEAT_INTERVAL_SEC = 5;
+export const DEVICE_OFFLINE_THRESHOLD_SECONDS = 90; // 6x default 15s heartbeat
+export const DEFAULT_HEARTBEAT_INTERVAL_SEC = 15;
+export const HIGH_FREQ_HEARTBEAT_INTERVAL_SEC = 3;
 export const HIGH_FREQ_WINDOW_SECONDS = 120;
 
 export function usernameToInternalEmail(username: string): string {

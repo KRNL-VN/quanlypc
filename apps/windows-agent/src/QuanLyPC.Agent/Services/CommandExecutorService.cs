@@ -100,7 +100,8 @@ public sealed class CommandExecutorService
             delay = Math.Clamp(d, 5, 300);
         }
         var flag = restart ? "/r" : "/s";
-        var psi = new ProcessStartInfo("shutdown.exe", $"{flag} /t {delay} /c \"QuanLyPC: Lệnh quản trị từ xa\"")
+        var shutdownExe = System.IO.Path.Combine(Environment.SystemDirectory, "shutdown.exe");
+        var psi = new ProcessStartInfo(shutdownExe, $"{flag} /t {delay} /c \"QuanLyPC: Lenh quan tri tu xa\"")
         {
             CreateNoWindow = true,
             UseShellExecute = false
@@ -120,7 +121,8 @@ public sealed class CommandExecutorService
 
     private static CommandResultPayload RunCancelShutdown()
     {
-        var psi = new ProcessStartInfo("shutdown.exe", "/a")
+        var shutdownExe = System.IO.Path.Combine(Environment.SystemDirectory, "shutdown.exe");
+        var psi = new ProcessStartInfo(shutdownExe, "/a")
         {
             CreateNoWindow = true,
             UseShellExecute = false
@@ -138,14 +140,27 @@ public sealed class CommandExecutorService
 
     private static CommandResultPayload RunSuspend(bool hibernate)
     {
-        var ok = SetSuspendState(hibernate, forceCritical: false, disableWakeEvent: false);
+        // Delay slightly so HTTP command result reaches the server before the PC enters Sleep/Hibernate
+        Task.Run(async () =>
+        {
+            await Task.Delay(1200);
+            try
+            {
+                System.Windows.Forms.Application.SetSuspendState(
+                    hibernate ? System.Windows.Forms.PowerState.Hibernate : System.Windows.Forms.PowerState.Suspend,
+                    force: false,
+                    disableWakeEvent: false);
+            }
+            catch
+            {
+                SetSuspendState(hibernate, forceCritical: false, disableWakeEvent: false);
+            }
+        });
         return new CommandResultPayload
         {
-            Success = ok,
-            ExitCode = ok ? 0 : 1,
-            Message = ok
-                ? (hibernate ? "Đã gửi yêu cầu Hibernate." : "Đã gửi yêu cầu Sleep.")
-                : "Phần cứng hoặc Windows không hỗ trợ trạng thái nguồn này."
+            Success = true,
+            ExitCode = 0,
+            Message = hibernate ? "Đang đưa máy vào chế độ Hibernate..." : "Đang đưa máy vào chế độ Sleep..."
         };
     }
 

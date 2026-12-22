@@ -8,7 +8,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>QuanLyPC.Agent</AssemblyName>
     <RootNamespace>QuanLyPC.Agent</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
     <Product>QuanLyPC Agent</Product>
     <Company>QuanLyPC</Company>
     <Description>Windows Monitoring and Remote Management Agent for QuanLyPC</Description>
@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.4" />
+    <PackageReference Include="SIPSorcery" Version="8.0.11" />
     <PackageReference Include="System.Diagnostics.EventLog" Version="9.0.2" />
     <PackageReference Include="System.Diagnostics.PerformanceCounter" Version="9.0.2" />
     <PackageReference Include="System.Management" Version="9.0.2" />

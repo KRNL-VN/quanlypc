@@ -15,7 +15,7 @@ import {
   CardTitle,
 } from "@/components/ui/primitives";
 
-const AGENT_VERSION = "1.0.0";
+const AGENT_VERSION = "1.0.1";
 
 export default function DownloadCenterPage() {
   const repo =

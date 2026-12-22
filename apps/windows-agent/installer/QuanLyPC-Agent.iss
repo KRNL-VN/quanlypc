@@ -2,7 +2,7 @@
 ; Produces QuanLyPC-Agent-Setup.exe with standard Windows Uninstaller
 
 #define MyAppName "QuanLyPC Agent"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "QuanLyPC"
 #define MyAppURL "https://quanlypc.vercel.app"
 #define MyAppExeName "QuanLyPC.Agent.exe"

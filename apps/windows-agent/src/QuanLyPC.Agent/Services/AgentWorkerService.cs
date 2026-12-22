@@ -2,23 +2,26 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using QuanLyPC.Agent.Models;
 
 namespace QuanLyPC.Agent.Services;
 
 public sealed class AgentWorkerService : IDisposable
 {
-    public const string AgentVersion = "1.0.0";
+    public const string AgentVersion = "1.0.1";
 
     private readonly SecureConfigStore _store;
     private readonly HardwareMonitorService _hardware;
     private readonly CommandExecutorService _executor;
+    private readonly WebRtcRemoteService _remote;
     private readonly HttpClient _http;
     private readonly HashSet<string> _executedIdempotencyKeys = new();
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
     private CancellationTokenSource? _cts;
@@ -42,6 +45,7 @@ public sealed class AgentWorkerService : IDisposable
         _executor = new CommandExecutorService();
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
         Config = _store.Load();
+        _remote = new WebRtcRemoteService(SendRemoteSignalAsync, Log);
     }
 
     public bool IsPaired =>
@@ -65,6 +69,11 @@ public sealed class AgentWorkerService : IDisposable
     public async Task<(bool Ok, string Message)> PairAsync(string serverUrl, string code)
     {
         var baseUrl = serverUrl.Trim().TrimEnd('/');
+        if (!baseUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !baseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            baseUrl = "https://" + baseUrl;
+        }
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out _))
             return (false, "URL máy chủ không hợp lệ.");
 
@@ -81,10 +90,13 @@ public sealed class AgentWorkerService : IDisposable
         try
         {
             using var resp = await _http.PostAsJsonAsync($"{baseUrl}/api/agent/pair", req, _jsonOptions);
-            var body = await resp.Content.ReadFromJsonAsync<PairResponse>(_jsonOptions);
+            var rawBody = await resp.Content.ReadAsStringAsync();
+            PairResponse? body = null;
+            try { body = JsonSerializer.Deserialize<PairResponse>(rawBody, _jsonOptions); } catch { }
+
             if (!resp.IsSuccessStatusCode || body == null || !body.Ok || string.IsNullOrWhiteSpace(body.DeviceToken))
             {
-                var err = body?.Error ?? $"Máy chủ trả về lỗi {(int)resp.StatusCode}.";
+                var err = body?.Error ?? $"HTTP {(int)resp.StatusCode}: {rawBody[..Math.Min(160, rawBody.Length)]}";
                 Log($"Liên kết thất bại: {err}");
                 return (false, err);
             }
@@ -96,7 +108,7 @@ public sealed class AgentWorkerService : IDisposable
             _store.SetEncryptedToken(Config, body.DeviceToken);
             _store.Save(Config);
 
-            _sendFullInventoryNext = false;
+            _sendFullInventoryNext = true;
             IsConnected = true;
             LastSyncAt = DateTime.Now;
             Log($"Liên kết thành công! Device ID: {body.DeviceId} (Token đã mã hóa DPAPI).");
@@ -112,6 +124,7 @@ public sealed class AgentWorkerService : IDisposable
 
     public void Unlink()
     {
+        _remote.Stop();
         _store.ClearPairing(Config);
         IsConnected = false;
         CurrentRemoteSession = null;
@@ -133,15 +146,11 @@ public sealed class AgentWorkerService : IDisposable
     public async Task EndRemoteSessionFromPcAsync()
     {
         var session = CurrentRemoteSession;
+        _remote.Stop();
         if (session == null || !IsPaired) return;
         try
         {
-            var token = _store.GetDecryptedToken(Config);
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{Config.ServerUrl}/api/agent/remote/signal");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            req.Headers.Add("X-Device-Id", Config.DeviceId);
-            req.Content = JsonContent.Create(new { sessionId = session.Id, status = "ended_by_pc" }, options: _jsonOptions);
-            await _http.SendAsync(req);
+            await SendRemoteSignalAsync(session.Id, new { sessionId = session.Id, status = "ended_by_pc" });
             Log("Người dùng tại PC đã chủ động ngắt phiên điều khiển từ xa.");
         }
         catch { }
@@ -152,14 +161,30 @@ public sealed class AgentWorkerService : IDisposable
         }
     }
 
+    private async Task SendRemoteSignalAsync(string sessionId, object body)
+    {
+        var token = _store.GetDecryptedToken(Config);
+        if (string.IsNullOrWhiteSpace(Config.DeviceId) || string.IsNullOrWhiteSpace(token)) return;
+        try
+        {
+            var baseUrl = Config.ServerUrl.TrimEnd('/');
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/agent/remote/signal");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            req.Headers.Add("X-Device-Id", Config.DeviceId);
+            req.Content = JsonContent.Create(body, options: _jsonOptions);
+            await _http.SendAsync(req);
+        }
+        catch { }
+    }
+
     private async Task RunLoopAsync(CancellationToken ct)
     {
-        Log("QuanLyPC Agent đã khởi động.");
+        Log($"QuanLyPC Agent v{AgentVersion} đã khởi động.");
         while (!ct.IsCancellationRequested)
         {
             if (!IsPaired || IsMonitoringPaused)
             {
-                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
                 continue;
             }
 
@@ -168,12 +193,14 @@ public sealed class AgentWorkerService : IDisposable
             if (resp != null)
             {
                 _backoffSec = 5;
-                delaySec = Math.Clamp(resp.PollIntervalSec, 5, 120);
+                delaySec = resp.ActiveRemoteSession != null
+                    ? 2
+                    : Math.Clamp(resp.PollIntervalSec, 3, 60);
             }
             else
             {
                 delaySec = _backoffSec;
-                _backoffSec = Math.Min(_backoffSec * 2, 120); // Exponential backoff
+                _backoffSec = Math.Min(_backoffSec * 2, 60);
                 Log($"Mất kết nối, thử lại sau {delaySec} giây...");
             }
 
@@ -205,12 +232,13 @@ public sealed class AgentWorkerService : IDisposable
             {
                 AgentVersion = AgentVersion,
                 UptimeSeconds = Environment.TickCount64 / 1000,
-                LocalIp = inv?.LocalIp,
+                LocalIp = inv?.LocalIp ?? _hardware.GetPrimaryLocalIp(),
                 Hardware = inv,
                 Metrics = new List<TelemetrySample> { sample }
             };
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{Config.ServerUrl}/api/agent/heartbeat");
+            var baseUrl = Config.ServerUrl.TrimEnd('/');
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/agent/heartbeat");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             req.Headers.Add("X-Device-Id", Config.DeviceId);
             req.Content = JsonContent.Create(payload, options: _jsonOptions);
@@ -218,13 +246,15 @@ public sealed class AgentWorkerService : IDisposable
             using var resp = await _http.SendAsync(req, ct);
             if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
-                Log("Token thiết bị đã bị thu hồi từ máy chủ. Vui lòng liên kết lại.");
+                Log("Token thiết bị đã bị thu hồi hoặc không hợp lệ (HTTP 401). Vui lòng liên kết lại.");
                 Unlink();
                 return null;
             }
 
             if (!resp.IsSuccessStatusCode)
             {
+                var errBody = await resp.Content.ReadAsStringAsync(ct);
+                Log($"Máy chủ trả về HTTP {(int)resp.StatusCode}: {errBody[..Math.Min(180, errBody.Length)]}");
                 IsConnected = false;
                 OnStateChanged?.Invoke();
                 return null;
@@ -237,11 +267,21 @@ public sealed class AgentWorkerService : IDisposable
             LastSyncAt = DateTime.Now;
             OnStateChanged?.Invoke();
 
-            // Remote session banner visibility
-            if (data.ActiveRemoteSession?.Id != CurrentRemoteSession?.Id)
+            // Remote session handling & always-visible banner
+            if (data.ActiveRemoteSession != null)
             {
-                CurrentRemoteSession = data.ActiveRemoteSession;
-                OnRemoteSessionChanged?.Invoke(CurrentRemoteSession);
+                if (CurrentRemoteSession?.Id != data.ActiveRemoteSession.Id)
+                {
+                    CurrentRemoteSession = data.ActiveRemoteSession;
+                    OnRemoteSessionChanged?.Invoke(CurrentRemoteSession);
+                }
+                _ = _remote.HandleSessionUpdateAsync(data.ActiveRemoteSession);
+            }
+            else if (CurrentRemoteSession != null)
+            {
+                _remote.Stop();
+                CurrentRemoteSession = null;
+                OnRemoteSessionChanged?.Invoke(null);
             }
 
             // Execute pending whitelisted commands
@@ -285,7 +325,8 @@ public sealed class AgentWorkerService : IDisposable
     {
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{Config.ServerUrl}/api/agent/commands/{commandId}/result");
+            var baseUrl = Config.ServerUrl.TrimEnd('/');
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/agent/commands/{commandId}/result");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             req.Headers.Add("X-Device-Id", Config.DeviceId);
             req.Content = JsonContent.Create(result, options: _jsonOptions);
@@ -301,6 +342,7 @@ public sealed class AgentWorkerService : IDisposable
 
     public void Dispose()
     {
+        _remote.Dispose();
         _cts?.Cancel();
         _cts?.Dispose();
         _http.Dispose();

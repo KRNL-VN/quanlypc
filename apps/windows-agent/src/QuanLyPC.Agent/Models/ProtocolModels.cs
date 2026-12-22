@@ -112,6 +112,7 @@ public sealed class ActiveRemoteSession
     public int MonitorIndex { get; set; }
     public string Quality { get; set; } = "medium";
     public string? OfferSdp { get; set; }
+    public List<System.Text.Json.JsonElement>? CallerIceCandidates { get; set; }
     public string Status { get; set; } = "";
 }
 

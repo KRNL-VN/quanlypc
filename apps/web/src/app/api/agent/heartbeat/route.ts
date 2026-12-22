@@ -8,40 +8,40 @@ import {
 } from "@quanlypc/shared";
 
 const metricSampleSchema = z.object({
-  recordedAt: z.string().optional(),
-  cpuPercent: z.number().nullable().optional(),
-  cpuTempC: z.number().nullable().optional(),
-  cpuClockMhz: z.number().nullable().optional(),
-  gpuPercent: z.number().nullable().optional(),
-  gpuTempC: z.number().nullable().optional(),
-  gpuVramUsedMb: z.number().nullable().optional(),
-  gpuVramTotalMb: z.number().nullable().optional(),
-  gpuClockMhz: z.number().nullable().optional(),
-  ramUsedMb: z.number().nullable().optional(),
-  ramAvailableMb: z.number().nullable().optional(),
-  ramTotalMb: z.number().nullable().optional(),
-  ramPercent: z.number().nullable().optional(),
-  diskUsedGb: z.number().nullable().optional(),
-  diskFreeGb: z.number().nullable().optional(),
-  diskReadMbps: z.number().nullable().optional(),
-  diskWriteMbps: z.number().nullable().optional(),
-  netUploadKbps: z.number().nullable().optional(),
-  netDownloadKbps: z.number().nullable().optional(),
-  netTotalSentMb: z.number().nullable().optional(),
-  netTotalRecvMb: z.number().nullable().optional(),
-  batteryPercent: z.number().nullable().optional(),
-  batteryCharging: z.boolean().nullable().optional(),
-  batteryDesignMwh: z.number().nullable().optional(),
-  batteryFullChargeMwh: z.number().nullable().optional(),
-  batteryWearPercent: z.number().nullable().optional(),
+  recordedAt: z.string().nullish(),
+  cpuPercent: z.number().nullish(),
+  cpuTempC: z.number().nullish(),
+  cpuClockMhz: z.number().nullish(),
+  gpuPercent: z.number().nullish(),
+  gpuTempC: z.number().nullish(),
+  gpuVramUsedMb: z.number().nullish(),
+  gpuVramTotalMb: z.number().nullish(),
+  gpuClockMhz: z.number().nullish(),
+  ramUsedMb: z.number().nullish(),
+  ramAvailableMb: z.number().nullish(),
+  ramTotalMb: z.number().nullish(),
+  ramPercent: z.number().nullish(),
+  diskUsedGb: z.number().nullish(),
+  diskFreeGb: z.number().nullish(),
+  diskReadMbps: z.number().nullish(),
+  diskWriteMbps: z.number().nullish(),
+  netUploadKbps: z.number().nullish(),
+  netDownloadKbps: z.number().nullish(),
+  netTotalSentMb: z.number().nullish(),
+  netTotalRecvMb: z.number().nullish(),
+  batteryPercent: z.number().nullish(),
+  batteryCharging: z.boolean().nullish(),
+  batteryDesignMwh: z.number().nullish(),
+  batteryFullChargeMwh: z.number().nullish(),
+  batteryWearPercent: z.number().nullish(),
 });
 
 const heartbeatSchema = z.object({
   agentVersion: z.string().max(32),
-  uptimeSeconds: z.number().nonnegative().optional(),
-  localIp: z.string().max(64).nullable().optional(),
-  hardware: z.record(z.any()).optional(),
-  metrics: z.array(metricSampleSchema).max(30).optional(),
+  uptimeSeconds: z.number().nonnegative().nullish(),
+  localIp: z.string().max(64).nullish(),
+  hardware: z.record(z.any()).nullish(),
+  metrics: z.array(metricSampleSchema).max(30).nullish(),
 });
 
 export async function POST(request: Request) {
@@ -111,7 +111,7 @@ export async function POST(request: Request) {
     updated_at: nowIso,
   };
 
-  if (parsed.data.uptimeSeconds !== undefined) {
+  if (parsed.data.uptimeSeconds !== undefined && parsed.data.uptimeSeconds !== null) {
     statusPayload.uptime_seconds = Math.floor(parsed.data.uptimeSeconds);
   }
 
