@@ -40,6 +40,9 @@ export function RemoteClient({
     Map<number, { total: number; parts: Uint8Array[] }>
   >(new Map());
   const lastMoveSentRef = React.useRef<number>(0);
+  const lastRenderedFrameIdRef = React.useRef<number>(0);
+  const decodingRef = React.useRef<boolean>(false);
+  const pendingBytesRef = React.useRef<Uint8Array | null>(null);
 
   const [sessionId, setSessionId] = React.useState<string | null>(null);
   const [status, setStatus] = React.useState<
@@ -84,6 +87,9 @@ export function RemoteClient({
     pcRef.current = null;
     addedCalleeCandidatesRef.current.clear();
     frameChunksRef.current.clear();
+    lastRenderedFrameIdRef.current = 0;
+    pendingBytesRef.current = null;
+    decodingRef.current = false;
     setHasFrames(false);
   }, []);
 
@@ -111,9 +117,14 @@ export function RemoteClient({
     }
   }
 
-  function renderJpegBytes(bytes: Uint8Array) {
+  function pumpFrameDecode() {
+    if (decodingRef.current || !pendingBytesRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const bytes = pendingBytesRef.current;
+    pendingBytesRef.current = null;
+    decodingRef.current = true;
+
     const blob = new Blob([bytes as unknown as BlobPart], {
       type: "image/jpeg",
     });
@@ -123,13 +134,26 @@ export function RemoteClient({
           canvas.width = bmp.width;
           canvas.height = bmp.height;
         }
-        const ctx = canvas.getContext("2d");
+        const ctx = canvas.getContext("2d", { alpha: false });
         ctx?.drawImage(bmp, 0, 0);
         bmp.close();
         frameCountRef.current += 1;
         setHasFrames(true);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        decodingRef.current = false;
+        if (pendingBytesRef.current) {
+          pumpFrameDecode();
+        }
+      });
+  }
+
+  function renderJpegBytes(frameId: number, bytes: Uint8Array) {
+    if (frameId < lastRenderedFrameIdRef.current) return;
+    lastRenderedFrameIdRef.current = frameId;
+    pendingBytesRef.current = bytes;
+    pumpFrameDecode();
   }
 
   function handleScreenPacket(data: ArrayBuffer | Blob | string) {
@@ -140,20 +164,20 @@ export function RemoteClient({
     }
     const view = new DataView(data);
     if (view.byteLength < 8) return;
-    // Header: [uint32 frameId][uint16 chunkIdx][uint16 totalChunks][payload...]
     const frameId = view.getUint32(0, true);
+    if (frameId < lastRenderedFrameIdRef.current) return;
     const chunkIdx = view.getUint16(4, true);
     const totalChunks = view.getUint16(6, true);
     const payload = new Uint8Array(data, 8);
 
     if (totalChunks === 1) {
-      renderJpegBytes(payload);
+      renderJpegBytes(frameId, payload);
       return;
     }
 
     let entry = frameChunksRef.current.get(frameId);
     if (!entry) {
-      if (frameChunksRef.current.size > 4) frameChunksRef.current.clear();
+      if (frameChunksRef.current.size > 3) frameChunksRef.current.clear();
       entry = { total: totalChunks, parts: new Array(totalChunks) };
       frameChunksRef.current.set(frameId, entry);
     }
@@ -177,7 +201,7 @@ export function RemoteClient({
         offset += entry.parts[i].byteLength;
       }
       frameChunksRef.current.delete(frameId);
-      renderJpegBytes(merged);
+      renderJpegBytes(frameId, merged);
     }
   }
 
@@ -224,7 +248,8 @@ export function RemoteClient({
       pcRef.current = pc;
 
       const screenDc = pc.createDataChannel("quanlypc-screen", {
-        ordered: true,
+        ordered: false,
+        maxRetransmits: 0,
       });
       screenDc.binaryType = "arraybuffer";
       screenDc.onmessage = (ev) => handleScreenPacket(ev.data);
@@ -626,7 +651,7 @@ export function RemoteClient({
               onMouseMove={(e) => {
                 if (viewOnly || status !== "connected") return;
                 const now = performance.now();
-                if (now - lastMoveSentRef.current < 40) return;
+                if (now - lastMoveSentRef.current < 16) return;
                 lastMoveSentRef.current = now;
                 const { x, y } = getNormCoords(e);
                 sendInput({ type: "mouse_move", x, y });

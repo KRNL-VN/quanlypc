@@ -9,7 +9,7 @@ namespace QuanLyPC.Agent.Services;
 
 public sealed class AgentWorkerService : IDisposable
 {
-    public const string AgentVersion = "1.0.2";
+    public const string AgentVersion = "1.0.3";
 
     private readonly SecureConfigStore _store;
     private readonly HardwareMonitorService _hardware;

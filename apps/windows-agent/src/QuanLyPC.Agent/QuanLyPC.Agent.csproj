@@ -8,7 +8,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>QuanLyPC.Agent</AssemblyName>
     <RootNamespace>QuanLyPC.Agent</RootNamespace>
-    <Version>1.0.2</Version>
+    <Version>1.0.3</Version>
     <Product>QuanLyPC Agent</Product>
     <Company>QuanLyPC</Company>
     <Description>Windows Monitoring and Remote Management Agent for QuanLyPC</Description>

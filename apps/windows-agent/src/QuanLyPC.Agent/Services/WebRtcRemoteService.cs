@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -11,8 +13,9 @@ using Forms = System.Windows.Forms;
 namespace QuanLyPC.Agent.Services;
 
 /// <summary>
-/// Manages WebRTC P2P Remote Desktop streaming over RTCDataChannel (zero frames ever touch Supabase DB).
-/// Always pairs with RemoteBannerWindow on screen; never operates silently.
+/// High-FPS WebRTC P2P Remote Desktop streaming over unordered RTCDataChannel.
+/// Uses Win32 BitBlt + reusable GDI/MemoryStream buffers + 16.6ms (60 FPS) Stopwatch pacing.
+/// Zero frames ever touch Supabase DB. Always pairs with RemoteBannerWindow on screen.
 /// </summary>
 public sealed class WebRtcRemoteService : IDisposable
 {
@@ -41,6 +44,30 @@ public sealed class WebRtcRemoteService : IDisposable
 
     [DllImport("user32.dll")]
     private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDesktopWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindowDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight,
+        IntPtr hdcSrc, int nXSrc, int nYSrc, int dwRop);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool StretchBlt(IntPtr hdcDest, int nXOriginDest, int nYOriginDest, int nWidthDest, int nHeightDest,
+        IntPtr hdcSrc, int nXOriginSrc, int nYOriginSrc, int nWidthSrc, int nHeightSrc, int dwRop);
+
+    [DllImport("gdi32.dll")]
+    private static extern int SetStretchBltMode(IntPtr hdc, int iStretchMode);
+
+    private const int SRCCOPY = 0x00CC0020;
+    private const int HALFTONE = 4;
+    private const int COLORONCOLOR = 3;
 
     private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
@@ -144,7 +171,6 @@ public sealed class WebRtcRemoteService : IDisposable
                 if (dc.label == "quanlypc-screen")
                 {
                     _screenDc = dc;
-                    // CRITICAL FIX: In SIPSorcery, dc.readyState may ALREADY be open when ondatachannel fires!
                     if (dc.readyState == RTCDataChannelState.open)
                     {
                         TryStartScreenCapture();
@@ -232,7 +258,7 @@ public sealed class WebRtcRemoteService : IDisposable
         if (_captureStarted || _screenDc == null) return;
         if (_screenDc.readyState != RTCDataChannelState.open) return;
         _captureStarted = true;
-        _log("Kênh hình ảnh P2P đã mở — bắt đầu phát màn hình.");
+        _log("Kênh hình ảnh P2P đã mở — bắt đầu phát màn hình tốc độ cao (mục tiêu 60 FPS).");
         StartScreenCaptureLoop();
     }
 
@@ -242,84 +268,149 @@ public sealed class WebRtcRemoteService : IDisposable
         _captureCts = new CancellationTokenSource();
         var ct = _captureCts.Token;
 
-        Task.Run(async () =>
+        Task.Factory.StartNew(() =>
         {
             var jpegEncoder = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+            using var ms = new MemoryStream(256 * 1024);
+            using var ep = new EncoderParameters(1);
+
+            Bitmap? reusableBmp = null;
+            Graphics? reusableGfx = null;
+            int allocW = 0, allocH = 0;
+            long lastJpegQ = -1;
             bool loggedFirstFrame = false;
 
-            while (!ct.IsCancellationRequested && _screenDc?.readyState == RTCDataChannelState.open)
+            const double targetFrameMs = 1000.0 / 60.0; // 16.67ms for 60 FPS
+            var sw = Stopwatch.StartNew();
+
+            try
             {
-                try
+                while (!ct.IsCancellationRequested && _screenDc?.readyState == RTCDataChannelState.open)
                 {
-                    var screens = Forms.Screen.AllScreens;
-                    var screen = screens[Math.Clamp(_monitorIndex, 0, Math.Max(0, screens.Length - 1))];
-                    var bounds = screen.Bounds;
-
-                    (int targetW, long jpegQ, int delayMs) = _quality switch
+                    var frameStartMs = sw.Elapsed.TotalMilliseconds;
+                    try
                     {
-                        "low" => (960, 45L, 140),
-                        "high" => (1600, 75L, 85),
-                        _ => (1280, 60L, 100)
-                    };
+                        // Backpressure guard: avoid overflowing SCTP send buffer
+                        if (_screenDc.bufferedAmount > 512 * 1024)
+                        {
+                            Thread.Sleep(4);
+                            continue;
+                        }
 
-                    var scale = Math.Min(1.0, (double)targetW / Math.Max(1, bounds.Width));
-                    int outW = Math.Max(320, (int)(bounds.Width * scale));
-                    int outH = Math.Max(180, (int)(bounds.Height * scale));
+                        var screens = Forms.Screen.AllScreens;
+                        var screen = screens[Math.Clamp(_monitorIndex, 0, Math.Max(0, screens.Length - 1))];
+                        var bounds = screen.Bounds;
 
-                    using var fullBmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
-                    using (var g = Graphics.FromImage(fullBmp))
-                    {
-                        g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+                        (int targetW, long jpegQ) = _quality switch
+                        {
+                            "low" => (960, 38L),
+                            "high" => (1600, 62L),
+                            _ => (1280, 48L)
+                        };
+
+                        var scale = Math.Min(1.0, (double)targetW / Math.Max(1, bounds.Width));
+                        int outW = Math.Max(320, (int)(bounds.Width * scale));
+                        int outH = Math.Max(180, (int)(bounds.Height * scale));
+
+                        // Reallocate ONLY when resolution changes (zero per-frame GC allocations!)
+                        if (reusableBmp == null || allocW != outW || allocH != outH)
+                        {
+                            reusableGfx?.Dispose();
+                            reusableBmp?.Dispose();
+                            reusableBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                            reusableGfx = Graphics.FromImage(reusableBmp);
+                            reusableGfx.CompositingMode = CompositingMode.SourceCopy;
+                            allocW = outW;
+                            allocH = outH;
+                        }
+
+                        // Single-step hardware-accelerated GDI StretchBlt/BitBlt directly from Desktop DC -> target Bitmap!
+                        var desktopHwnd = GetDesktopWindow();
+                        var desktopDc = GetWindowDC(desktopHwnd);
+                        try
+                        {
+                            var destDc = reusableGfx!.GetHdc();
+                            try
+                            {
+                                if (outW == bounds.Width && outH == bounds.Height)
+                                {
+                                    BitBlt(destDc, 0, 0, outW, outH, desktopDc, bounds.Left, bounds.Top, SRCCOPY);
+                                }
+                                else
+                                {
+                                    SetStretchBltMode(destDc, COLORONCOLOR);
+                                    StretchBlt(destDc, 0, 0, outW, outH, desktopDc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
+                                }
+                            }
+                            finally
+                            {
+                                reusableGfx.ReleaseHdc(destDc);
+                            }
+                        }
+                        finally
+                        {
+                            ReleaseDC(desktopHwnd, desktopDc);
+                        }
+
+                        if (lastJpegQ != jpegQ)
+                        {
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, jpegQ);
+                            lastJpegQ = jpegQ;
+                        }
+
+                        ms.SetLength(0);
+                        reusableBmp.Save(ms, jpegEncoder, ep);
+                        var buffer = ms.GetBuffer();
+                        int len = (int)ms.Length;
+
+                        SendChunkedFrame(buffer, len);
+
+                        if (!loggedFirstFrame)
+                        {
+                            loggedFirstFrame = true;
+                            _log($"Đã phát khung hình 60FPS đầu tiên ({outW}x{outH}, {len / 1024} KB).");
+                        }
+
+                        // Frame pacing for 60 FPS target
+                        var elapsed = sw.Elapsed.TotalMilliseconds - frameStartMs;
+                        var sleepMs = (int)(targetFrameMs - elapsed);
+                        if (sleepMs > 1)
+                        {
+                            Thread.Sleep(sleepMs);
+                        }
                     }
-
-                    using var resized = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
-                    using (var g2 = Graphics.FromImage(resized))
+                    catch (Exception ex)
                     {
-                        g2.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
-                        g2.DrawImage(fullBmp, 0, 0, outW, outH);
+                        _log($"Lỗi chụp/gửi khung hình: {ex.Message}");
+                        Thread.Sleep(100);
                     }
-
-                    using var ms = new MemoryStream();
-                    using var ep = new EncoderParameters(1);
-                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, jpegQ);
-                    resized.Save(ms, jpegEncoder, ep);
-                    var jpegBytes = ms.ToArray();
-
-                    SendChunkedFrame(jpegBytes);
-                    if (!loggedFirstFrame)
-                    {
-                        loggedFirstFrame = true;
-                        _log($"Đã phát khung hình đầu tiên ({outW}x{outH}, {jpegBytes.Length / 1024} KB).");
-                    }
-                    await Task.Delay(delayMs, ct);
-                }
-                catch (OperationCanceledException) { break; }
-                catch (Exception ex)
-                {
-                    _log($"Lỗi chụp/gửi khung hình: {ex.Message}");
-                    await Task.Delay(400, ct);
                 }
             }
-            _captureStarted = false;
-        }, ct);
+            finally
+            {
+                reusableGfx?.Dispose();
+                reusableBmp?.Dispose();
+                _captureStarted = false;
+            }
+        }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
 
-    private void SendChunkedFrame(byte[] jpegBytes)
+    private void SendChunkedFrame(byte[] jpegBuffer, int totalLength)
     {
         if (_screenDc?.readyState != RTCDataChannelState.open) return;
-        const int maxChunk = 12_000;
-        ushort totalChunks = (ushort)Math.Max(1, (jpegBytes.Length + maxChunk - 1) / maxChunk);
+        const int maxChunk = 14_000;
+        ushort totalChunks = (ushort)Math.Max(1, (totalLength + maxChunk - 1) / maxChunk);
         uint frameId = ++_frameCounter;
 
         for (ushort i = 0; i < totalChunks; i++)
         {
             int offset = i * maxChunk;
-            int len = Math.Min(maxChunk, jpegBytes.Length - offset);
+            int len = Math.Min(maxChunk, totalLength - offset);
             var packet = new byte[8 + len];
             BitConverter.TryWriteBytes(packet.AsSpan(0, 4), frameId);
             BitConverter.TryWriteBytes(packet.AsSpan(4, 2), i);
             BitConverter.TryWriteBytes(packet.AsSpan(6, 2), totalChunks);
-            Buffer.BlockCopy(jpegBytes, offset, packet, 8, len);
+            Buffer.BlockCopy(jpegBuffer, offset, packet, 8, len);
             _screenDc.send(packet);
         }
     }
