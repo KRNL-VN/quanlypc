@@ -19,6 +19,7 @@ public sealed class WebRtcRemoteService : IDisposable
     private readonly Func<string, object, Task> _sendSignalAsync;
     private readonly Action<string> _log;
     private readonly HashSet<string> _addedCallerCandidates = new();
+    private readonly SemaphoreSlim _signalLock = new(1, 1);
 
     private RTCPeerConnection? _pc;
     private RTCDataChannel? _screenDc;
@@ -26,10 +27,11 @@ public sealed class WebRtcRemoteService : IDisposable
     private CancellationTokenSource? _captureCts;
 
     private string? _sessionId;
-    private bool _viewOnly = true;
+    private bool _viewOnly = false;
     private int _monitorIndex = 0;
     private string _quality = "medium";
     private uint _frameCounter = 0;
+    private bool _captureStarted = false;
 
     [DllImport("user32.dll")]
     private static extern bool SetCursorPos(int X, int Y);
@@ -44,6 +46,8 @@ public sealed class WebRtcRemoteService : IDisposable
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
     private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
     private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+    private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
     private const uint KEYEVENTF_KEYUP = 0x0002;
 
@@ -75,6 +79,19 @@ public sealed class WebRtcRemoteService : IDisposable
         }
     }
 
+    private async Task SendSignalSerializedAsync(string sessionId, object payload)
+    {
+        await _signalLock.WaitAsync();
+        try
+        {
+            await _sendSignalAsync(sessionId, payload);
+        }
+        finally
+        {
+            _signalLock.Release();
+        }
+    }
+
     private async Task StartPeerAsync(ActiveRemoteSession session)
     {
         try
@@ -95,7 +112,7 @@ public sealed class WebRtcRemoteService : IDisposable
             pc.onicecandidate += cand =>
             {
                 if (cand == null || _sessionId == null) return;
-                _ = _sendSignalAsync(_sessionId, new
+                _ = SendSignalSerializedAsync(_sessionId, new
                 {
                     sessionId = _sessionId,
                     iceCandidate = new
@@ -112,7 +129,8 @@ public sealed class WebRtcRemoteService : IDisposable
                 _log($"WebRTC P2P state: {state}");
                 if (state == RTCPeerConnectionState.connected && _sessionId != null)
                 {
-                    _ = _sendSignalAsync(_sessionId, new { sessionId = _sessionId, status = "connected" });
+                    _ = SendSignalSerializedAsync(_sessionId, new { sessionId = _sessionId, status = "connected" });
+                    TryStartScreenCapture();
                 }
                 else if (state is RTCPeerConnectionState.failed or RTCPeerConnectionState.closed)
                 {
@@ -122,14 +140,19 @@ public sealed class WebRtcRemoteService : IDisposable
 
             pc.ondatachannel += dc =>
             {
+                _log($"DataChannel nhận được: {dc.label} (state={dc.readyState})");
                 if (dc.label == "quanlypc-screen")
                 {
                     _screenDc = dc;
-                    dc.onopen += () =>
+                    // CRITICAL FIX: In SIPSorcery, dc.readyState may ALREADY be open when ondatachannel fires!
+                    if (dc.readyState == RTCDataChannelState.open)
                     {
-                        _log("Kênh hình ảnh P2P đã mở — bắt đầu phát màn hình.");
-                        StartScreenCaptureLoop();
-                    };
+                        TryStartScreenCapture();
+                    }
+                    else
+                    {
+                        dc.onopen += () => TryStartScreenCapture();
+                    }
                 }
                 else if (dc.label == "quanlypc-control")
                 {
@@ -147,7 +170,7 @@ public sealed class WebRtcRemoteService : IDisposable
             if (offerResult != SetDescriptionResultEnum.OK)
             {
                 _log($"Lỗi SDP offer: {offerResult}");
-                await _sendSignalAsync(session.Id, new { sessionId = session.Id, status = "failed" });
+                await SendSignalSerializedAsync(session.Id, new { sessionId = session.Id, status = "failed" });
                 Stop();
                 return;
             }
@@ -160,7 +183,7 @@ public sealed class WebRtcRemoteService : IDisposable
             var answer = pc.createAnswer(null);
             await pc.setLocalDescription(answer);
 
-            await _sendSignalAsync(session.Id, new
+            await SendSignalSerializedAsync(session.Id, new
             {
                 sessionId = session.Id,
                 status = "signaling",
@@ -173,7 +196,7 @@ public sealed class WebRtcRemoteService : IDisposable
         {
             _log($"Lỗi khởi tạo WebRTC: {ex.Message}");
             if (_sessionId != null)
-                await _sendSignalAsync(_sessionId, new { sessionId = _sessionId, status = "failed" });
+                await SendSignalSerializedAsync(_sessionId, new { sessionId = _sessionId, status = "failed" });
             Stop();
         }
     }
@@ -204,6 +227,15 @@ public sealed class WebRtcRemoteService : IDisposable
         }
     }
 
+    private void TryStartScreenCapture()
+    {
+        if (_captureStarted || _screenDc == null) return;
+        if (_screenDc.readyState != RTCDataChannelState.open) return;
+        _captureStarted = true;
+        _log("Kênh hình ảnh P2P đã mở — bắt đầu phát màn hình.");
+        StartScreenCaptureLoop();
+    }
+
     private void StartScreenCaptureLoop()
     {
         _captureCts?.Cancel();
@@ -213,6 +245,8 @@ public sealed class WebRtcRemoteService : IDisposable
         Task.Run(async () =>
         {
             var jpegEncoder = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+            bool loggedFirstFrame = false;
+
             while (!ct.IsCancellationRequested && _screenDc?.readyState == RTCDataChannelState.open)
             {
                 try
@@ -224,11 +258,11 @@ public sealed class WebRtcRemoteService : IDisposable
                     (int targetW, long jpegQ, int delayMs) = _quality switch
                     {
                         "low" => (960, 45L, 140),
-                        "high" => (1600, 78L, 85),
-                        _ => (1280, 62L, 100)
+                        "high" => (1600, 75L, 85),
+                        _ => (1280, 60L, 100)
                     };
 
-                    var scale = Math.Min(1.0, (double)targetW / bounds.Width);
+                    var scale = Math.Min(1.0, (double)targetW / Math.Max(1, bounds.Width));
                     int outW = Math.Max(320, (int)(bounds.Width * scale));
                     int outH = Math.Max(180, (int)(bounds.Height * scale));
 
@@ -252,18 +286,28 @@ public sealed class WebRtcRemoteService : IDisposable
                     var jpegBytes = ms.ToArray();
 
                     SendChunkedFrame(jpegBytes);
+                    if (!loggedFirstFrame)
+                    {
+                        loggedFirstFrame = true;
+                        _log($"Đã phát khung hình đầu tiên ({outW}x{outH}, {jpegBytes.Length / 1024} KB).");
+                    }
                     await Task.Delay(delayMs, ct);
                 }
                 catch (OperationCanceledException) { break; }
-                catch { await Task.Delay(250, ct); }
+                catch (Exception ex)
+                {
+                    _log($"Lỗi chụp/gửi khung hình: {ex.Message}");
+                    await Task.Delay(400, ct);
+                }
             }
+            _captureStarted = false;
         }, ct);
     }
 
     private void SendChunkedFrame(byte[] jpegBytes)
     {
         if (_screenDc?.readyState != RTCDataChannelState.open) return;
-        const int maxChunk = 14_000; // safe under 16KB SCTP DataChannel limit
+        const int maxChunk = 12_000;
         ushort totalChunks = (ushort)Math.Max(1, (jpegBytes.Length + maxChunk - 1) / maxChunk);
         uint frameId = ++_frameCounter;
 
@@ -296,6 +340,7 @@ public sealed class WebRtcRemoteService : IDisposable
 
             if (type == "config")
             {
+                if (root.TryGetProperty("viewOnly", out var vo)) _viewOnly = vo.GetBoolean();
                 if (root.TryGetProperty("monitorIndex", out var mi)) _monitorIndex = mi.GetInt32();
                 if (root.TryGetProperty("quality", out var q) && q.GetString() is string qs) _quality = qs;
                 return;
@@ -307,26 +352,39 @@ public sealed class WebRtcRemoteService : IDisposable
             var screen = screens[Math.Clamp(_monitorIndex, 0, Math.Max(0, screens.Length - 1))];
             var bounds = screen.Bounds;
 
-            if (type is "mouse_click" or "mouse_dblclick")
+            if (type == "mouse_move")
+            {
+                int x = bounds.Left + (int)(root.GetProperty("x").GetDouble() * bounds.Width);
+                int y = bounds.Top + (int)(root.GetProperty("y").GetDouble() * bounds.Height);
+                SetCursorPos(x, y);
+            }
+            else if (type == "mouse_down")
             {
                 int x = bounds.Left + (int)(root.GetProperty("x").GetDouble() * bounds.Width);
                 int y = bounds.Top + (int)(root.GetProperty("y").GetDouble() * bounds.Height);
                 var btn = root.TryGetProperty("button", out var b) ? b.GetString() : "left";
                 SetCursorPos(x, y);
-                if (btn == "right")
+                uint flag = btn switch
                 {
-                    mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, UIntPtr.Zero);
-                    mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, UIntPtr.Zero);
-                }
-                else
+                    "right" => MOUSEEVENTF_RIGHTDOWN,
+                    "middle" => MOUSEEVENTF_MIDDLEDOWN,
+                    _ => MOUSEEVENTF_LEFTDOWN
+                };
+                mouse_event(flag, 0, 0, 0, UIntPtr.Zero);
+            }
+            else if (type == "mouse_up")
+            {
+                int x = bounds.Left + (int)(root.GetProperty("x").GetDouble() * bounds.Width);
+                int y = bounds.Top + (int)(root.GetProperty("y").GetDouble() * bounds.Height);
+                var btn = root.TryGetProperty("button", out var b) ? b.GetString() : "left";
+                SetCursorPos(x, y);
+                uint flag = btn switch
                 {
-                    int clicks = type == "mouse_dblclick" ? 2 : 1;
-                    for (int c = 0; c < clicks; c++)
-                    {
-                        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-                        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-                    }
-                }
+                    "right" => MOUSEEVENTF_RIGHTUP,
+                    "middle" => MOUSEEVENTF_MIDDLEUP,
+                    _ => MOUSEEVENTF_LEFTUP
+                };
+                mouse_event(flag, 0, 0, 0, UIntPtr.Zero);
             }
             else if (type == "mouse_wheel")
             {
@@ -348,6 +406,7 @@ public sealed class WebRtcRemoteService : IDisposable
 
     public void Stop()
     {
+        _captureStarted = false;
         _captureCts?.Cancel();
         _captureCts?.Dispose();
         _captureCts = null;
@@ -361,5 +420,9 @@ public sealed class WebRtcRemoteService : IDisposable
         _addedCallerCandidates.Clear();
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        Stop();
+        _signalLock.Dispose();
+    }
 }

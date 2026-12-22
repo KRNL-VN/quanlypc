@@ -4,6 +4,8 @@ import * as React from "react";
 import {
   Eye,
   Info,
+  Maximize2,
+  Minimize2,
   MonitorPlay,
   MousePointerClick,
   ShieldCheck,
@@ -26,6 +28,7 @@ export function RemoteClient({
   deviceId: string;
   canOperate: boolean;
 }) {
+  const viewportRef = React.useRef<HTMLDivElement | null>(null);
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const pcRef = React.useRef<RTCPeerConnection | null>(null);
   const controlDcRef = React.useRef<RTCDataChannel | null>(null);
@@ -33,21 +36,40 @@ export function RemoteClient({
   const timeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const pingIntervalRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const addedCalleeCandidatesRef = React.useRef<Set<string>>(new Set());
-  const frameChunksRef = React.useRef<Map<number, { total: number; parts: Uint8Array[] }>>(new Map());
+  const frameChunksRef = React.useRef<
+    Map<number, { total: number; parts: Uint8Array[] }>
+  >(new Map());
+  const lastMoveSentRef = React.useRef<number>(0);
 
   const [sessionId, setSessionId] = React.useState<string | null>(null);
   const [status, setStatus] = React.useState<
     "idle" | "signaling" | "connected" | "ended" | "error"
   >("idle");
-  const [viewOnly, setViewOnly] = React.useState(true);
+  const [viewOnly, setViewOnly] = React.useState(false);
   const [monitorIndex, setMonitorIndex] = React.useState(0);
   const [quality, setQuality] = React.useState<"low" | "medium" | "high">(
     "medium"
   );
+  const [isFullscreen, setIsFullscreen] = React.useState(false);
   const [latencyMs, setLatencyMs] = React.useState<number | null>(null);
   const [fps, setFps] = React.useState<number | null>(null);
+  const [hasFrames, setHasFrames] = React.useState(false);
   const [statusNote, setStatusNote] = React.useState<string | null>(null);
   const frameCountRef = React.useRef(0);
+
+  const viewOnlyRef = React.useRef(viewOnly);
+  const monitorIndexRef = React.useRef(monitorIndex);
+  const qualityRef = React.useRef(quality);
+
+  React.useEffect(() => {
+    viewOnlyRef.current = viewOnly;
+  }, [viewOnly]);
+  React.useEffect(() => {
+    monitorIndexRef.current = monitorIndex;
+  }, [monitorIndex]);
+  React.useEffect(() => {
+    qualityRef.current = quality;
+  }, [quality]);
 
   const cleanupPeer = React.useCallback(() => {
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
@@ -62,25 +84,39 @@ export function RemoteClient({
     pcRef.current = null;
     addedCalleeCandidatesRef.current.clear();
     frameChunksRef.current.clear();
+    setHasFrames(false);
   }, []);
 
   React.useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
     const fpsTimer = setInterval(() => {
-      if (frameCountRef.current > 0) {
-        setFps(frameCountRef.current);
-        frameCountRef.current = 0;
-      }
+      setFps(frameCountRef.current);
+      frameCountRef.current = 0;
     }, 1000);
     return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
       clearInterval(fpsTimer);
       cleanupPeer();
     };
   }, [cleanupPeer]);
 
+  function toggleFullscreen() {
+    if (!document.fullscreenElement) {
+      viewportRef.current?.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
   function renderJpegBytes(bytes: Uint8Array) {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const blob = new Blob([bytes as unknown as BlobPart], { type: "image/jpeg" });
+    const blob = new Blob([bytes as unknown as BlobPart], {
+      type: "image/jpeg",
+    });
     createImageBitmap(blob)
       .then((bmp) => {
         if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
@@ -91,12 +127,17 @@ export function RemoteClient({
         ctx?.drawImage(bmp, 0, 0);
         bmp.close();
         frameCountRef.current += 1;
+        setHasFrames(true);
       })
       .catch(() => {});
   }
 
-  function handleScreenPacket(data: ArrayBuffer | string) {
+  function handleScreenPacket(data: ArrayBuffer | Blob | string) {
     if (typeof data === "string") return;
+    if (data instanceof Blob) {
+      data.arrayBuffer().then(handleScreenPacket).catch(() => {});
+      return;
+    }
     const view = new DataView(data);
     if (view.byteLength < 8) return;
     // Header: [uint32 frameId][uint16 chunkIdx][uint16 totalChunks][payload...]
@@ -140,6 +181,27 @@ export function RemoteClient({
     }
   }
 
+  function syncConfigToAgent(next: {
+    viewOnly?: boolean;
+    monitorIndex?: number;
+    quality?: "low" | "medium" | "high";
+  }) {
+    if (controlDcRef.current?.readyState === "open") {
+      controlDcRef.current.send(JSON.stringify({ type: "config", ...next }));
+    }
+    if (sessionId) {
+      fetch(`/api/devices/${deviceId}/remote`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "signal",
+          sessionId,
+          ...next,
+        }),
+      }).catch(() => {});
+    }
+  }
+
   async function startSession() {
     if (!canOperate) return;
     cleanupPeer();
@@ -162,8 +224,7 @@ export function RemoteClient({
       pcRef.current = pc;
 
       const screenDc = pc.createDataChannel("quanlypc-screen", {
-        ordered: false,
-        maxRetransmits: 0,
+        ordered: true,
       });
       screenDc.binaryType = "arraybuffer";
       screenDc.onmessage = (ev) => handleScreenPacket(ev.data);
@@ -178,6 +239,15 @@ export function RemoteClient({
         ordered: true,
       });
       controlDc.onopen = () => {
+        // Immediately sync viewOnly, monitorIndex, quality to Windows Agent
+        controlDc.send(
+          JSON.stringify({
+            type: "config",
+            viewOnly: viewOnlyRef.current,
+            monitorIndex: monitorIndexRef.current,
+            quality: qualityRef.current,
+          })
+        );
         pingIntervalRef.current = setInterval(() => {
           if (controlDc.readyState === "open") {
             controlDc.send(JSON.stringify({ type: "ping", ts: Date.now() }));
@@ -213,7 +283,6 @@ export function RemoteClient({
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      // Brief wait for initial ICE gathering so offer SDP includes host/srflx candidates
       await new Promise<void>((resolve) => {
         if (pc.iceGatheringState === "complete") return resolve();
         const done = () => {
@@ -249,12 +318,11 @@ export function RemoteClient({
       const sid = data.sessionId as string;
       setSessionId(sid);
 
-      // Connection timeout guard (25s) so UI never spins forever
       timeoutRef.current = setTimeout(() => {
         if (pcRef.current && pcRef.current.connectionState !== "connected") {
           setStatus("error");
           setStatusNote(
-            "Hết thời gian chờ kết nối (25s). Kiểm tra Windows Agent đã cập nhật v1.0.1+, đang trực tuyến và không bị tường lửa chặn UDP."
+            "Hết thời gian chờ kết nối (25s). Kiểm tra Windows Agent đã cập nhật v1.0.2+, đang trực tuyến và không bị tường lửa chặn UDP."
           );
         }
       }, 25_000);
@@ -307,7 +375,9 @@ export function RemoteClient({
               return;
             }
             if (row.answer_sdp && !pc.currentRemoteDescription) {
-              setStatusNote("Đã nhận phản hồi từ PC, đang thiết lập kết nối P2P...");
+              setStatusNote(
+                "Đã nhận phản hồi từ PC, đang thiết lập kết nối P2P..."
+              );
               await pc.setRemoteDescription({
                 type: "answer",
                 sdp: row.answer_sdp,
@@ -340,6 +410,9 @@ export function RemoteClient({
   }
 
   async function endSession() {
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
     if (sessionId) {
       await fetch(`/api/devices/${deviceId}/remote`, {
         method: "POST",
@@ -358,21 +431,18 @@ export function RemoteClient({
     controlDcRef.current.send(JSON.stringify(event));
   }
 
-  function updateConfigOnAgent(next: {
-    monitorIndex?: number;
-    quality?: "low" | "medium" | "high";
-  }) {
-    if (controlDcRef.current?.readyState === "open") {
-      controlDcRef.current.send(JSON.stringify({ type: "config", ...next }));
-    }
-  }
-
   function getNormCoords(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
     return {
       x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
       y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
     };
+  }
+
+  function handleToggleViewOnly() {
+    const next = !viewOnly;
+    setViewOnly(next);
+    syncConfigToAgent({ viewOnly: next });
   }
 
   return (
@@ -419,7 +489,7 @@ export function RemoteClient({
         </CardHeader>
 
         <CardContent className="space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             {status === "idle" || status === "ended" || status === "error" ? (
               <Button onClick={startSession} disabled={!canOperate}>
                 <MonitorPlay className="h-4 w-4" />
@@ -434,18 +504,18 @@ export function RemoteClient({
 
             <Button
               size="sm"
-              variant={viewOnly ? "secondary" : "outline"}
-              onClick={() => setViewOnly((v) => !v)}
+              variant={viewOnly ? "secondary" : "primary"}
+              onClick={handleToggleViewOnly}
             >
               {viewOnly ? (
                 <>
                   <Eye className="h-3.5 w-3.5" />
-                  Chế độ Chỉ xem (Bật)
+                  Chế độ Chỉ xem
                 </>
               ) : (
                 <>
                   <MousePointerClick className="h-3.5 w-3.5" />
-                  Cho phép Chuột & Phím
+                  Đang bật Chuột & Phím
                 </>
               )}
             </Button>
@@ -455,7 +525,7 @@ export function RemoteClient({
               onChange={(e) => {
                 const idx = Number(e.target.value);
                 setMonitorIndex(idx);
-                updateConfigOnAgent({ monitorIndex: idx });
+                syncConfigToAgent({ monitorIndex: idx });
               }}
               className="h-8 rounded-md border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950"
             >
@@ -469,7 +539,7 @@ export function RemoteClient({
               onChange={(e) => {
                 const q = e.target.value as "low" | "medium" | "high";
                 setQuality(q);
-                updateConfigOnAgent({ quality: q });
+                syncConfigToAgent({ quality: q });
               }}
               className="h-8 rounded-md border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950"
             >
@@ -477,6 +547,25 @@ export function RemoteClient({
               <option value="medium">Chất lượng: Cân bằng</option>
               <option value="high">Chất lượng: Cao</option>
             </select>
+
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={toggleFullscreen}
+              title="Toàn màn hình"
+            >
+              {isFullscreen ? (
+                <>
+                  <Minimize2 className="h-3.5 w-3.5" />
+                  Thoát toàn màn hình
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="h-3.5 w-3.5" />
+                  Toàn màn hình
+                </>
+              )}
+            </Button>
           </div>
 
           {statusNote && (
@@ -485,8 +574,9 @@ export function RemoteClient({
             </div>
           )}
 
-          {/* Interactive P2P Canvas Viewport */}
+          {/* Interactive P2P Canvas Viewport (supports Full Screen!) */}
           <div
+            ref={viewportRef}
             tabIndex={0}
             onKeyDown={(e) => {
               if (viewOnly || status !== "connected") return;
@@ -498,33 +588,83 @@ export function RemoteClient({
               e.preventDefault();
               sendInput({ type: "key_up", keyCode: e.keyCode });
             }}
-            className="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-950 text-slate-400 outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-800"
+            className={`relative flex w-full items-center justify-center overflow-hidden bg-slate-950 text-slate-400 outline-none focus:ring-2 focus:ring-blue-500 ${
+              isFullscreen
+                ? "h-screen w-screen"
+                : "aspect-video rounded-lg border border-slate-200 dark:border-slate-800"
+            }`}
           >
+            {/* Floating toolbar in Fullscreen mode */}
+            {isFullscreen && (
+              <div className="absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-slate-700 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 shadow-lg backdrop-blur-xs">
+                <span className="tabular-nums font-medium">
+                  {fps ?? 0} FPS · {latencyMs ?? "--"} ms
+                </span>
+                <button
+                  onClick={handleToggleViewOnly}
+                  className="rounded px-2 py-0.5 hover:bg-slate-800"
+                >
+                  {viewOnly ? "Chỉ xem" : "Chuột & Phím: Bật"}
+                </button>
+                <button
+                  onClick={toggleFullscreen}
+                  className="rounded px-2 py-0.5 hover:bg-slate-800"
+                >
+                  Thu nhỏ
+                </button>
+                <button
+                  onClick={endSession}
+                  className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-500"
+                >
+                  Ngắt phiên
+                </button>
+              </div>
+            )}
+
             <canvas
               ref={canvasRef}
-              onClick={(e) => {
+              onMouseMove={(e) => {
+                if (viewOnly || status !== "connected") return;
+                const now = performance.now();
+                if (now - lastMoveSentRef.current < 40) return;
+                lastMoveSentRef.current = now;
                 const { x, y } = getNormCoords(e);
-                sendInput({ type: "mouse_click", x, y, button: "left" });
+                sendInput({ type: "mouse_move", x, y });
               }}
-              onDoubleClick={(e) => {
-                const { x, y } = getNormCoords(e);
-                sendInput({ type: "mouse_dblclick", x, y, button: "left" });
-              }}
-              onContextMenu={(e) => {
+              onMouseDown={(e) => {
+                viewportRef.current?.focus();
+                if (viewOnly || status !== "connected") return;
                 e.preventDefault();
                 const { x, y } = getNormCoords(e);
-                sendInput({ type: "mouse_click", x, y, button: "right" });
+                const button =
+                  e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
+                sendInput({ type: "mouse_down", x, y, button });
               }}
+              onMouseUp={(e) => {
+                if (viewOnly || status !== "connected") return;
+                e.preventDefault();
+                const { x, y } = getNormCoords(e);
+                const button =
+                  e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
+                sendInput({ type: "mouse_up", x, y, button });
+              }}
+              onContextMenu={(e) => e.preventDefault()}
               onWheel={(e) => {
+                if (viewOnly || status !== "connected") return;
                 sendInput({ type: "mouse_wheel", deltaY: e.deltaY });
               }}
-              className="h-full w-full object-contain"
+              className={`h-full w-full object-contain ${
+                !viewOnly && status === "connected" ? "cursor-crosshair" : ""
+              }`}
             />
-            {status !== "connected" && (
+
+            {(!hasFrames || status !== "connected") && (
               <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
                 <MonitorPlay className="mb-2 h-10 w-10 opacity-40" />
                 <p className="text-sm font-medium text-slate-300">
-                  Khung hiển thị màn hình WebRTC P2P
+                  {status === "connected"
+                    ? "Đã kết nối P2P — đang chờ khung hình đầu tiên từ Windows Agent..."
+                    : "Khung hiển thị màn hình WebRTC P2P"}
                 </p>
                 <p className="mt-1 max-w-md text-xs text-slate-500">
                   Hình ảnh truyền trực tiếp giữa Windows Agent và trình duyệt
